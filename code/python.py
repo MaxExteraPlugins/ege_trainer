@@ -3,19 +3,19 @@ __id__ = "ege_trainer"
 __name__ = "ЕГЭ Тренер"
 __description__ = "Решение заданий для подготовки к ЕГЭ с ege.sdamgia.ru, а также статистика"
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.4.4"
+__version__ = "1.4.5"
 __min_version__ = "12.10.6"
 __icon__ = "MaxExteraPluginsStickers/4"
 
-__requirements__ = ["beautifulsoup4", "requests", "lxml"]
+__requirements__ = ["beautifulsoup4", "requests"]
 
-import random, re, json, requests, time
+import html as html_mod, random, re, json, requests, time
 from bs4 import BeautifulSoup
 from typing import Dict, Any, List
 
 from base_plugin import BasePlugin, MenuItemData, MenuItemType
 from android_utils import run_on_ui_thread, OnClickListener, OnLongClickListener
-from client_utils import run_on_queue, get_last_fragment
+from client_utils import run_on_queue, get_last_fragment, EXTERNAL_NETWORK_QUEUE
 from ui.alert import AlertDialogBuilder
 from ui.settings import Header, Switch, Text, Divider
 from java import jclass
@@ -62,13 +62,14 @@ class EgeActionBarHook:
             if not actionBar:
                 return
             menu = actionBar.createMenu()
-            if menu.findViewById(7778) is not None:
+            if menu.getItem(7778) is not None:
                 return
             R_drawable = jclass("org.telegram.messenger.R$drawable")
             item = menu.addItem(7778, R_drawable.msg_help)
             menu.removeView(item)
-            menu.addView(item, menu.getChildCount() - 1)
+            menu.addView(item, max(0, menu.getChildCount() - 1))
             item.setOnClickListener(OnClickListener(lambda v: self.plugin._on_drawer(None)))
+            self.plugin._actionbar_menus.append(menu)
         except:
             pass
 
@@ -150,12 +151,27 @@ class AuthorChannelHelper:
 
     def on_event(self, event_type):
         try:
+            if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                return
             name = str(event_type).upper()
             if name.endswith("START") or name.endswith("RESUME"):
-                if self.is_subscribed() and not self.plugin.get_setting("was_subscribed", False):
-                    self.plugin.set_setting("was_subscribed", True)
-                    self._dismiss_active_dialog()
-                    self._notify_subscribed()
+                def _bg_check():
+                    try:
+                        if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                            return
+                        if self.is_subscribed():
+                            def _ui_done():
+                                if self._stopped:
+                                    return
+                                self.plugin.set_setting("was_subscribed", True)
+                                self._dismiss_active_dialog()
+                                self._notify_subscribed()
+                            from android_utils import run_on_ui_thread
+                            run_on_ui_thread(_ui_done)
+                    except Exception:
+                        pass
+                from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+                run_on_queue(_bg_check, EXTERNAL_NETWORK_QUEUE)
         except Exception:
             pass
 
@@ -180,19 +196,28 @@ class AuthorChannelHelper:
     def _load_remote_links_async(self):
         def worker():
             try:
-                import urllib.request, json
+                if self._stopped:
+                    return
+                import time, urllib.request, json
+                now = int(time.time())
+                last_ts = int(self.plugin.get_setting("remote_links_cache_ts", 0) or 0)
+                if now - last_ts < 21600 and self.plugin.get_setting("remote_links_cache", None):
+                    if not int(self.plugin.get_setting("resolved_channel_id", 0) or 0):
+                        links = self._get_links()
+                        self._resolve_channel_in_telegram(links.get("channel_username", "MaxExteraPlugins"))
+                    return
                 req = urllib.request.Request(self.CONFIG_URL, headers={"User-Agent": "MaxExteraPlugins"})
                 with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
+                    if resp.status == 200 and not self._stopped:
                         data = json.loads(resp.read().decode("utf-8"))
                         if isinstance(data, dict):
                             self.plugin.set_setting("remote_links_cache", json.dumps(data))
+                            self.plugin.set_setting("remote_links_cache_ts", now)
                             self._resolve_channel_in_telegram(data.get("channel_username", "MaxExteraPlugins"))
             except Exception:
                 pass
-        import threading
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(worker, EXTERNAL_NETWORK_QUEUE)
 
     def _open_url(self, url: str, view=None):
         try:
@@ -215,30 +240,34 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
-            clean_user = username.lstrip("@")
+            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from client_utils import RequestCallback
+            clean_user = str(username or "").lstrip("@")
+            if not clean_user:
+                return
             acc = int(UserConfig.selectedAccount)
             mc = MessagesController.getInstance(acc)
             if not mc: return
             req = TLRPC.TL_contacts_resolveUsername()
             req.username = clean_user
             helper_ref = self
-            class Delegate(RequestDelegate):
-                def run(self, response, error):
-                    if error is None and response is not None:
-                        chats = getattr(response, "chats", None)
-                        if chats is not None and chats.size() > 0:
-                            for a in range(UserConfig.MAX_ACCOUNT_COUNT):
-                                try:
-                                    if UserConfig.getInstance(a).isClientActivated():
-                                        MessagesController.getInstance(a).putChats(chats, False)
-                                except Exception:
-                                    pass
-                            c = chats.get(0)
-                            cid = getattr(c, "id", 0)
-                            if cid > 0:
-                                helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
-            ConnectionsManager.getInstance(acc).sendRequest(req, Delegate())
+            def _on_resolved(response, error):
+                try:
+                    if helper_ref._stopped or error is not None or response is None:
+                        return
+                    chats = getattr(response, "chats", None)
+                    if chats is not None and chats.size() > 0:
+                        try:
+                            MessagesController.getInstance(acc).putChats(chats, False)
+                        except Exception:
+                            pass
+                        c = chats.get(0)
+                        cid = getattr(c, "id", 0)
+                        if cid > 0:
+                            helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
+                except Exception:
+                    pass
+            ConnectionsManager.getInstance(acc).sendRequest(req, RequestCallback(_on_resolved, acc))
         except Exception:
             pass
 
@@ -294,7 +323,7 @@ class AuthorChannelHelper:
                             d_chan = getattr(mc, "dialogsChannelsOnly", None)
                             if d_chan is not None and d_chan.size() > 0:
                                 dialog_lists.append(d_chan)
-                            d_all = getattr(mc, "allDialogs", None)
+                            d_all = mc.getAllDialogs() if hasattr(mc, "getAllDialogs") else getattr(mc, "allDialogs", None)
                             if d_all is not None and d_all.size() > 0:
                                 dialog_lists.append(d_all)
 
@@ -357,25 +386,7 @@ class AuthorChannelHelper:
                                     except Exception:
                                         pass
 
-                                try:
-                                    cur = db.queryFinalized("SELECT uid, name FROM chats WHERE LOWER(name) LIKE ?", ["%" + target + "%"])
-                                    if cur is not None:
-                                        while cur.next():
-                                            c_id = cur.longValue(0)
-                                            if c_id > 0:
-                                                if not saved_cid:
-                                                    saved_cid = int(c_id)
-                                                    self.plugin.set_setting("resolved_channel_id", saved_cid)
-                                                cur_d = db.queryFinalized("SELECT did FROM dialogs WHERE did = ?", [JLong(-c_id)])
-                                                if cur_d is not None:
-                                                    in_dlg = bool(cur_d.next())
-                                                    cur_d.dispose()
-                                                    if in_dlg:
-                                                        cur.dispose()
-                                                        return True
-                                        cur.dispose()
-                                except Exception:
-                                    pass
+                                pass
                         except Exception:
                             pass
                 except Exception:
@@ -456,26 +467,8 @@ class AuthorChannelHelper:
             res.extend(author_items)
             res.append(Divider())
 
-        cleaned_items = []
         if original_items:
-            skipping_info = False
-            for item in original_items:
-                item_cls = type(item).__name__
-                if item_cls == "Header":
-                    txt = str(getattr(item, "text", "") or getattr(item, "title", "") or "").lower()
-                    if "информ" in txt or "inform" in txt:
-                        skipping_info = True
-                        continue
-                    else:
-                        skipping_info = False
-                elif skipping_info and item_cls == "Divider":
-                    skipping_info = False
-                    continue
-
-                if not skipping_info:
-                    cleaned_items.append(item)
-
-        res.extend(cleaned_items)
+            res.extend(original_items)
         return res
 
     def _dismiss_active_dialog(self):
@@ -489,7 +482,8 @@ class AuthorChannelHelper:
     def _is_dialog_active(self) -> bool:
         try:
             if self._active_dialog is not None:
-                return bool(self._active_dialog.isShowing())
+                dlg = self._active_dialog.get_dialog() if hasattr(self._active_dialog, "get_dialog") else self._active_dialog
+                return bool(dlg is not None and dlg.isShowing())
         except Exception:
             pass
         return False
@@ -504,7 +498,7 @@ class AuthorChannelHelper:
     def _check_initial_subscription_flow(self):
         def flow():
             try:
-                if self.plugin.get_setting("never_show_sub_prompt", False):
+                if self._stopped or self.plugin.get_setting("never_show_sub_prompt", False):
                     return
 
                 current_ver = str(getattr(self.plugin, "__version__", globals().get("__version__", "1.0.0")) or "1.0.0")
@@ -519,11 +513,12 @@ class AuthorChannelHelper:
                     self.plugin.set_setting("was_subscribed", True)
                     return
 
-                self._show_subscription_prompt(current_ver)
+                if not self._stopped:
+                    self._show_subscription_prompt(current_ver)
             except Exception:
                 pass
-        from android_utils import run_on_ui_thread
-        run_on_ui_thread(flow, 1500)
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(flow, EXTERNAL_NETWORK_QUEUE, 1500)
 
     def _create_card_content(self, act, title_text, message_text):
         try:
@@ -531,7 +526,6 @@ class AuthorChannelHelper:
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
             from org.telegram.ui.ActionBar import Theme
-            from client_utils import create_sticker_drawable
 
             dp = AndroidUtilities.dp
 
@@ -543,7 +537,10 @@ class AuthorChannelHelper:
             sticker_drawable = None
             if self.icon_sticker:
                 try:
-                    sticker_drawable = create_sticker_drawable(self.icon_sticker, dp(120), dp(120))
+                    import client_utils as _cu
+                    _csd_fn = getattr(_cu, "create_sticker_drawable", None)
+                    if callable(_csd_fn):
+                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
                 except Exception:
                     pass
 
@@ -584,7 +581,7 @@ class AuthorChannelHelper:
     def _show_subscription_prompt(self, current_ver: str):
         def show():
             try:
-                if self._is_dialog_active(): return
+                if self._stopped or self._is_dialog_active(): return
                 from client_utils import get_last_fragment
                 frag = get_last_fragment()
                 if not frag: return
@@ -643,7 +640,13 @@ class SdamGIAPlugin(BasePlugin):
     def on_plugin_load(self):
         self._author_helper = AuthorChannelHelper(self, icon_sticker="MaxExteraPluginsStickers/4")
         self._author_helper.on_load()
-        self._dlg = None; self._ldg = None
+        self._dlg = None; self._ldg = None; self._prof_dlg = None; self._stats_dlg = None
+        self._webviews = []
+        self._actionbar_menus = []
+        self._problem_cache = {}
+        self._load_gen = 0
+        self._session = requests.Session()
+        self._session.headers.update(_HDR)
         if self.get_setting("show_in_drawer", True):
             self._add_drawer_item()
         try:
@@ -652,7 +655,65 @@ class SdamGIAPlugin(BasePlugin):
         except:
             pass
 
-    def on_plugin_unload(self): pass
+    def _track_wv(self, wv):
+        self._webviews.append(wv)
+        if len(self._webviews) > 16:
+            old = self._webviews.pop(0)
+            self._destroy_wv(old)
+
+    def _destroy_wv(self, wv):
+        if wv is None:
+            return
+        try:
+            parent = wv.getParent()
+            if parent is not None:
+                parent.removeView(wv)
+        except Exception:
+            pass
+        try:
+            wv.stopLoading()
+            wv.loadUrl("about:blank")
+            wv.destroy()
+        except Exception:
+            pass
+
+    def on_plugin_unload(self):
+        self._load_gen += 1
+        if hasattr(self, "_author_helper"):
+            self._author_helper.on_unload()
+        try:
+            self._remove_drawer_item()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_session", None) is not None:
+                self._session.close()
+                self._session = None
+        except Exception:
+            pass
+        def _cleanup_ui():
+            for attr in ("_ldg", "_dlg", "_prof_dlg", "_stats_dlg"):
+                dlg = getattr(self, attr, None)
+                if dlg is not None:
+                    try:
+                        dlg.dismiss()
+                    except Exception:
+                        pass
+                    setattr(self, attr, None)
+            for wv in list(getattr(self, "_webviews", [])):
+                self._destroy_wv(wv)
+            if hasattr(self, "_webviews"):
+                self._webviews.clear()
+            for menu in list(getattr(self, "_actionbar_menus", [])):
+                try:
+                    item = menu.getItem(7778)
+                    if item is not None:
+                        menu.removeView(item)
+                except Exception:
+                    pass
+            if hasattr(self, "_actionbar_menus"):
+                self._actionbar_menus.clear()
+        run_on_ui_thread(_cleanup_ui)
 
     def _add_drawer_item(self):
         self.add_menu_item(MenuItemData(
@@ -698,10 +759,10 @@ class SdamGIAPlugin(BasePlugin):
             Header(text="Отображение кнопки"),
             Switch(key="show_in_drawer", text="Боковое меню",
                 default=True, subtext="Кнопка в боковом меню",
-                icon="msg_menu", on_change=self._on_drawer_toggle),
+                icon="msg_list", on_change=self._on_drawer_toggle),
             Switch(key="show_in_actionbar", text="Главный экран",
                 default=False, subtext="Иконка на верхней панели главной страницы",
-                icon="msg_header"),
+                icon="msg_pin"),
             Divider(),
             Header(text="Общие"),
             Switch(key="show_solution", text="Показывать решение",
@@ -715,11 +776,7 @@ class SdamGIAPlugin(BasePlugin):
         ]
         for k, v in SUBJECTS.items():
             items.append(Switch(key="subj_" + k, text=v["name"],
-                default=True, icon="msg_menu"))
-        if hasattr(self, "_author_helper"):
-
-            return self._author_helper.prepend_settings(items)
-
+                default=True, icon="msg_list"))
         return items
 
     def _on_stats_click(self, view):
@@ -851,6 +908,7 @@ class SdamGIAPlugin(BasePlugin):
         wv.setBackgroundColor(Color.TRANSPARENT)
         wv.loadDataWithBaseURL(None, self._html(table_html, bg, fg, accent),
             "text/html", "utf-8", None)
+        self._track_wv(wv)
         d = AlertDialogBuilder(a)
         d.set_title(name)
         d.set_view(wv, -2)
@@ -858,6 +916,7 @@ class SdamGIAPlugin(BasePlugin):
             lambda b, w: (b.dismiss(), run_on_ui_thread(self._show_stats)))
         d.set_negative_button("Закрыть", lambda b, w: b.dismiss())
         d.show()
+        self._stats_dlg = d
 
     def _today(self):
         return time.strftime("%Y-%m-%d")
@@ -973,7 +1032,7 @@ class SdamGIAPlugin(BasePlugin):
         fire = str(streak) if streak > 0 else "0"
         html = ("<div style='text-align:center;padding:12px 0'>"
             "<div style='font-size:20px;font-weight:700;margin-bottom:4px'>"
-            + uname + "</div>"
+            + html_mod.escape(uname) + "</div>"
             "<div style='font-size:28px;margin-bottom:16px'>"
             + fire + " \U0001f525</div>"
             "<table style='width:100%;border-collapse:collapse;font-size:14px'>"
@@ -997,6 +1056,7 @@ class SdamGIAPlugin(BasePlugin):
         ws.setJavaScriptEnabled(False); ws.setDefaultTextEncodingName("utf-8")
         wv.setBackgroundColor(Color.TRANSPARENT)
         wv.loadDataWithBaseURL(None, self._html(html, bg, fg, accent), "text/html", "utf-8", None)
+        self._track_wv(wv)
         sc = ScrollView(a); sc.setFillViewport(True)
         root = LinearLayout(a); root.setOrientation(LinearLayout.VERTICAL)
         pad = AndroidUtilities.dp(8); root.setPadding(pad, pad, pad, pad)
@@ -1057,7 +1117,12 @@ class SdamGIAPlugin(BasePlugin):
         d.show(); d.set_cancelable(False)
 
     def _load(self, sk, tn):
+        self._load_gen += 1
+        gen = self._load_gen
         def spinner():
+            if gen != self._load_gen:
+                return
+            self._hld()
             f = get_last_fragment()
             if not f: return
             a = f.getParentActivity()
@@ -1068,11 +1133,15 @@ class SdamGIAPlugin(BasePlugin):
         def work():
             try:
                 p = self._fetch(sk, tn)
-                run_on_ui_thread(lambda pr=p, s=sk: (self._hld(), self._show(pr, s)))
+                if gen != self._load_gen:
+                    return
+                run_on_ui_thread(lambda pr=p, s=sk, g=gen: (self._hld(), self._show(pr, s)) if g == self._load_gen else None)
             except Exception as exc:
+                if gen != self._load_gen:
+                    return
                 e = str(exc) or "Ошибка"
-                run_on_ui_thread(lambda er=e, s=sk, t=tn: (self._hld(), self._err(er, s, t)))
-        run_on_queue(work)
+                run_on_ui_thread(lambda er=e, s=sk, t=tn, g=gen: (self._hld(), self._err(er, s, t)) if g == self._load_gen else None)
+        run_on_queue(work, EXTERNAL_NETWORK_QUEUE)
 
     def _hld(self):
         if self._ldg:
@@ -1094,23 +1163,30 @@ class SdamGIAPlugin(BasePlugin):
 
     def _fetch(self, sk, tn):
         base = self._base(sk)
-        s = requests.Session()
-        s.headers.update(_HDR)
+        s = getattr(self, "_session", None)
+        if s is None:
+            s = requests.Session()
+            s.headers.update(_HDR)
+            self._session = s
 
-        catalog_url = base + "/prob_catalog"
-        resp = s.get(catalog_url, timeout=20)
-        resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "lxml")
-
-        cat_id = self._find_category_for_task(soup, tn, base, s)
-
-        if not cat_id:
-            return self._fetch_via_test(sk, tn, s)
-
-        problem_ids = self._get_problems_from_category(base, cat_id, s)
-
+        cache_key = (sk, tn)
+        problem_ids = self._problem_cache.get(cache_key)
         if not problem_ids:
-            return self._fetch_via_test(sk, tn, s)
+            catalog_url = base + "/prob_catalog"
+            resp = s.get(catalog_url, timeout=20)
+            resp.raise_for_status()
+            soup = BeautifulSoup(resp.text, "html.parser")
+
+            cat_id = self._find_category_for_task(soup, tn, base, s)
+
+            if not cat_id:
+                return self._fetch_via_test(sk, tn, s)
+
+            problem_ids = self._get_problems_from_category(base, cat_id, s)
+
+            if not problem_ids:
+                return self._fetch_via_test(sk, tn, s)
+            self._problem_cache[cache_key] = problem_ids
 
         pid = random.choice(problem_ids)
         return self._get_problem_by_id(base, pid, tn, s)
@@ -1148,7 +1224,7 @@ class SdamGIAPlugin(BasePlugin):
         try:
             resp = session.get(url, timeout=20)
             resp.raise_for_status()
-            soup = BeautifulSoup(resp.text, "lxml")
+            soup = BeautifulSoup(resp.text, "html.parser")
 
             problem_ids = []
             for link in soup.find_all('a', href=True):
@@ -1168,7 +1244,7 @@ class SdamGIAPlugin(BasePlugin):
         resp = session.get(url, timeout=20)
         resp.raise_for_status()
 
-        soup = BeautifulSoup(resp.text, "lxml")
+        soup = BeautifulSoup(resp.text, "html.parser")
 
         cond_html = ""
         pbody = soup.find('div', class_='pbody')
@@ -1242,7 +1318,7 @@ class SdamGIAPlugin(BasePlugin):
 
         test_url = base + "/test?id=" + tid
         resp = session.get(test_url, timeout=20)
-        soup = BeautifulSoup(resp.text, "lxml")
+        soup = BeautifulSoup(resp.text, "html.parser")
 
         for link in soup.find_all('a', href=True):
             href = link.get('href', '')
@@ -1256,7 +1332,7 @@ class SdamGIAPlugin(BasePlugin):
     def _fix_images(self, html, base):
         if not html:
             return html
-        soup = BeautifulSoup(html, "lxml")
+        soup = BeautifulSoup(html, "html.parser")
         for img in soup.find_all("img"):
             src = img.get("src", "")
             if src.startswith("/"):
@@ -1297,6 +1373,7 @@ class SdamGIAPlugin(BasePlugin):
         wv.setBackgroundColor(Color.TRANSPARENT)
         wv.loadDataWithBaseURL(self._base(sk),
             self._html(p["condition_html"], bg, fg, accent), "text/html", "utf-8", None)
+        self._track_wv(wv)
         wv_lp = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, AndroidUtilities.dp(250))
         root.addView(wv, wv_lp)
@@ -1357,6 +1434,13 @@ class SdamGIAPlugin(BasePlugin):
         root.addView(nav, nlp)
         sc.addView(root)
 
+        sol_wvs = []
+        def _clear_res():
+            for old_sw in sol_wvs:
+                self._destroy_wv(old_sw)
+            sol_wvs.clear()
+            res.removeAllViews()
+
         def _show_sol_and_mark(container):
             if self.get_setting("show_solution", True) and p.get("solution_html"):
                 self._tv(container, ctx, "Решение:", 14, True,
@@ -1372,6 +1456,8 @@ class SdamGIAPlugin(BasePlugin):
                     ViewGroup.LayoutParams.MATCH_PARENT, AndroidUtilities.dp(300))
                 container.addView(sw, sw_lp)
                 self._make_wv_scrollable(sw)
+                sol_wvs.append(sw)
+                self._track_wv(sw)
             self._tv(container, ctx, "Оцените себя:", 13, False,
                 Theme.getColor(Theme.key_dialogTextGray2), top=12, bottom=4)
             mark_row = LinearLayout(ctx); mark_row.setOrientation(LinearLayout.HORIZONTAL)
@@ -1404,7 +1490,7 @@ class SdamGIAPlugin(BasePlugin):
                 if not u:
                     Toast.makeText(ctx, "Введите ответ!", Toast.LENGTH_SHORT).show(); return
                 c = p.get("answer", "")
-                res.removeAllViews(); res.setVisibility(View.VISIBLE)
+                _clear_res(); res.setVisibility(View.VISIBLE)
                 def norm(s):
                     return (s.lower().replace(" ","").replace(",",".")
                         .replace("\u2212","-").replace("\u2013","-")
@@ -1427,7 +1513,7 @@ class SdamGIAPlugin(BasePlugin):
 
         def on_show_ans(v):
             c = p.get("answer", "")
-            res.removeAllViews(); res.setVisibility(View.VISIBLE)
+            _clear_res(); res.setVisibility(View.VISIBLE)
             if c:
                 self._tv(res, ctx, "Ответ: " + c, 15, True,
                     Theme.getColor(Theme.key_dialogTextBlue2), bottom=4)

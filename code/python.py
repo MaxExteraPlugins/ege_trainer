@@ -3,7 +3,7 @@ __id__ = "ege_trainer"
 __name__ = "ЕГЭ Тренер"
 __description__ = "Решение заданий для подготовки к ЕГЭ с ege.sdamgia.ru, а также статистика"
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "1.4.7"
+__version__ = "1.4.8"
 __min_version__ = "13.1.1"
 __icon__ = "MaxExteraPluginsStickers/4"
 
@@ -292,8 +292,9 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from org.telegram.tgnet import ConnectionsManager
             from client_utils import RequestCallback
+            from java import jclass as _jclass
             clean_user = str(username or "").lstrip("@")
             if not clean_user:
                 return
@@ -301,7 +302,17 @@ class AuthorChannelHelper:
             mc = MessagesController.getInstance(acc)
             if not mc:
                 return
-            req = TLRPC.TL_contacts_resolveUsername()
+            req = None
+            for _cls_name in ("org.telegram.tlgen.TLMethod_contacts_resolveUsername", "org.telegram.tgnet.TLRPC$TL_contacts_resolveUsername"):
+                try:
+                    _c = _jclass(_cls_name)
+                    if _c is not None:
+                        req = _c()
+                        break
+                except Exception:
+                    pass
+            if req is None:
+                return
             req.username = clean_user
             helper_ref = self
             def _on_resolved(response, error):
